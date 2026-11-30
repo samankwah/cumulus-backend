@@ -128,10 +128,11 @@ forecast_products:
 subseasonal:
   # Sub-seasonal (S2S) runs downscaled to 0.1 degrees over Africa (46 daily leads; one run or an
   # ensemble). The default model: Aurora with the IMERG-calibrated precipitation head, downscaled
-  # with the UNet. The labels below are fallbacks; each model's entry in `models` sets its own.
-  source_id: aurora_imerg_unet
-  model_label: Aurora-IMERG · UNet
-  source_label: Aurora (IMERG head) · UNet downscaled
+  # with the diffusion UNet (an ensemble). The labels below are fallbacks; each model's entry in
+  # `models` sets its own.
+  source_id: aurora_imerg_diffusion
+  model_label: Aurora-IMERG · Diffusion
+  source_label: Aurora (IMERG head) · diffusion UNet downscaled (ensemble)
   wet_day_threshold_mm: 1.0
   dry_spell_min_days: 5
   wet_spell_min_days: 3

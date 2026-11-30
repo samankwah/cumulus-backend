@@ -77,7 +77,7 @@ def settings(monkeypatch, tmp_path):
     monkeypatch.setenv("CUMULUS_SUBSEASONAL__ARCHIVE_SUMMARIES", "false")
     monkeypatch.setenv("CUMULUS_SUBSEASONAL__RAW_CACHE_DIR", str(tmp_path / "raw-cache"))
     # The tests were written against IFS-UNet as the default model; the shipped default is checked
-    # separately (test_shipped_default_model_is_aurora_imerg_unet).
+    # separately (test_shipped_default_model_is_aurora_imerg_diffusion).
     monkeypatch.setenv("CUMULUS_SUBSEASONAL__SOURCE_ID", "ifs_unet")
     # Observed rain lives in its own temporary folder, so no real or demo observations leak in.
     monkeypatch.setenv("CUMULUS_SUBSEASONAL__OBSERVED__ARTIFACT_DIR", str(tmp_path / "observed"))
@@ -665,12 +665,12 @@ def test_registry_provenance_fills_in_what_the_path_does_not_say(settings, tmp_p
     assert "sampler" not in provenance and "checkpoint" not in provenance
 
 
-def test_shipped_default_model_is_aurora_imerg_unet(monkeypatch):
+def test_shipped_default_model_is_aurora_imerg_diffusion(monkeypatch):
     monkeypatch.delenv("CUMULUS_SUBSEASONAL__SOURCE_ID", raising=False)
     get_settings.cache_clear()
     try:
         config = get_settings().subseasonal
-        assert config.source_id == "aurora_imerg_unet"
+        assert config.source_id == "aurora_imerg_diffusion"
         families = {(spec.family, spec.downscaling) for spec in config.models.values()}
         assert families == {(family, method) for family in ("ifs", "aurora_imerg", "aurora_era5") for method in ("unet", "diffusion", "flow_matching", "bilinear")}
         assert all(spec.live and spec.sas_secret == "ITALYNORTH_SAS_URL" for spec in config.models.values())

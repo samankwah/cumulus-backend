@@ -2,8 +2,8 @@
 
 Scales never rescale to the data: a given colour means the same amount on every day and
 every run, which is what makes stepping through lead days meaningful (ECMWF/Meteoblue style).
-Rain ramps run light sky-blue to deep violet (sequential, readable for common colour-vision
-deficiencies); dry-spell ramps run sand to rust; wet-spell ramps run mint to deep teal.
+Rain uses the Weather Skill agent's scale (white through greens and blues to red); dry-spell
+ramps run sand to rust; wet-spell ramps run mint to deep teal.
 """
 
 from __future__ import annotations
@@ -55,39 +55,35 @@ def _fmt(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else f"{value:g}"
 
 
-RAIN_DAILY = Legend(
-    key="rain_daily",
-    unit="mm",
-    bins=_bins(
-        [1, 2, 5, 10, 20, 30, 50, 75, 100],
-        ["#cfeefa", "#9bd9f2", "#5cbbe6", "#2f96d4", "#2a6fc0", "#3e4ca8", "#5a2f97", "#7a1f86", "#9c1470"],
-        "mm",
-    ),
-    note="Below 1 mm not shown",
-    below_min_transparent=True,
-)
+# One rain scale for daily, weekly and 46-day amounts: the one the Weather Skill agent draws its
+# charts with (white, sand, greens, blues, purples, then yellow, orange and red for heavy rain), so
+# the map and the agent's plots of the same forecast look alike.
+RAIN_EDGES = [0, 1, 2, 5, 10, 15, 20, 30, 40, 50, 75, 100, 150, 200]
+RAIN_COLORS = [
+    "#ffffff",  # 0–1
+    "#f6e8c3",  # 1–2
+    "#e8d4a0",  # 2–5
+    "#c8ffbe",  # 5–10
+    "#78f573",  # 10–15
+    "#1eb41e",  # 15–20
+    "#50a5f5",  # 20–30
+    "#1e6eeb",  # 30–40
+    "#a08cff",  # 40–50
+    "#7060dc",  # 50–75
+    "#fffaaa",  # 75–100
+    "#ffa000",  # 100–150
+    "#ff1400",  # 150–200
+    "#a50000",  # 200+
+]
 
-RAIN_WEEKLY = Legend(
-    key="rain_weekly",
-    unit="mm",
-    bins=_bins(
-        [0, 5, 10, 25, 50, 75, 100, 150, 200],
-        ["#f3e9cf", "#cfeefa", "#9bd9f2", "#5cbbe6", "#2f96d4", "#2a6fc0", "#3e4ca8", "#5a2f97", "#7a1f86"],
-        "mm",
-        first_label="<5",
-    ),
-)
 
-RAIN_TOTAL = Legend(
-    key="rain_total",
-    unit="mm",
-    bins=_bins(
-        [0, 25, 50, 100, 150, 200, 300, 400],
-        ["#f3e9cf", "#cfeefa", "#9bd9f2", "#5cbbe6", "#2f96d4", "#2a6fc0", "#3e4ca8", "#5a2f97"],
-        "mm",
-        first_label="<25",
-    ),
-)
+def _rain_legend(key: str) -> Legend:
+    return Legend(key=key, unit="mm", bins=_bins(RAIN_EDGES, RAIN_COLORS, "mm", first_label="<1"))
+
+
+RAIN_DAILY = _rain_legend("rain_daily")
+RAIN_WEEKLY = _rain_legend("rain_weekly")
+RAIN_TOTAL = _rain_legend("rain_total")
 
 RAINY_DAYS = Legend(
     key="rainy_days",

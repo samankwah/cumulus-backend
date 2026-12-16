@@ -1184,11 +1184,10 @@ def _render_tile(run: PreparedRun, selection: LayerSelection, z: int, x: int, y:
         return _empty_tile()
 
     field_values = layer_field(run, selection)
-    if selection.layer == "onset":
-        # Interpolating between day numbers would invent dates, so each pixel takes its cell's value.
-        values = _nearest(field_values, run.latitudes, run.longitudes, latitudes, longitudes)
-    else:
-        values = _bilinear(field_values, run.latitudes, run.longitudes, latitudes, longitudes)
+    # Each pixel takes its forecast cell's value, so the map shows the model's own 0.1 degree squares
+    # (as the Weather Skill agent's charts do) rather than a smoothed field; it also keeps onset from
+    # inventing dates between day numbers. Area means are unaffected.
+    values = _nearest(field_values, run.latitudes, run.longitudes, latitudes, longitudes)
     legend = _legend_for(run, selection)
     classes = legends.classify(values, legend)
     colors = legends.bin_colors_rgb(legend)
@@ -1198,21 +1197,6 @@ def _render_tile(run: PreparedRun, selection: LayerSelection, z: int, x: int, y:
     rgba[..., 3] = np.where(visible, legend.opacity, 0).astype(np.uint8)
     rgba[~visible, :3] = 0
     return encode_png(rgba)
-
-
-def _bilinear(grid: np.ndarray, grid_lat: np.ndarray, grid_lon: np.ndarray, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-    """Bilinear interpolation of an ascending regular grid onto the (lat x lon) pixel mesh."""
-    fy = np.clip(np.interp(lat, grid_lat, np.arange(grid_lat.size)), 0, grid_lat.size - 1)
-    fx = np.clip(np.interp(lon, grid_lon, np.arange(grid_lon.size)), 0, grid_lon.size - 1)
-    y0 = np.floor(fy).astype(int)
-    x0 = np.floor(fx).astype(int)
-    y1 = np.minimum(y0 + 1, grid_lat.size - 1)
-    x1 = np.minimum(x0 + 1, grid_lon.size - 1)
-    wy = (fy - y0)[:, None]
-    wx = (fx - x0)[None, :]
-    top = grid[np.ix_(y0, x0)] * (1 - wx) + grid[np.ix_(y0, x1)] * wx
-    bottom = grid[np.ix_(y1, x0)] * (1 - wx) + grid[np.ix_(y1, x1)] * wx
-    return top * (1 - wy) + bottom * wy
 
 
 def _nearest(grid: np.ndarray, grid_lat: np.ndarray, grid_lon: np.ndarray, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:

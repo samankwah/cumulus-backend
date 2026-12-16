@@ -171,12 +171,13 @@ def test_onset_legend_labels_weeks_with_dates():
     assert legends.classify(np.array([0.0, 1.0, 7.0, 8.0, 46.0, np.nan]), legend).tolist() == [0, 1, 1, 2, 7, -1]
 
 
-def test_legend_classification_is_fixed_and_transparent_below_daily_minimum():
-    values = np.array([np.nan, 0.4, 1.0, 4.9, 150.0])
-    assert legends.classify(values, legends.RAIN_DAILY).tolist() == [-1, -1, 0, 1, 8]
-    assert legends.classify(np.array([0.0, 4.9, 5.0, 999.0]), legends.RAIN_WEEKLY).tolist() == [0, 0, 1, 8]
+def test_rain_legends_share_the_agent_scale():
+    values = np.array([np.nan, 0.4, 1.0, 4.9, 15.0, 150.0, 999.0])
+    for legend in (legends.RAIN_DAILY, legends.RAIN_WEEKLY, legends.RAIN_TOTAL):
+        assert legends.classify(values, legend).tolist() == [-1, 0, 1, 2, 5, 12, 13]
     bins = legends.legend_payload(legends.RAIN_TOTAL)["bins"]
-    assert bins[0]["label"] == "<25" and bins[-1]["max"] is None and bins[-1]["label"] == "400+"
+    assert bins[0]["label"] == "<1" and bins[0]["color"] == "#ffffff"
+    assert bins[-1]["max"] is None and bins[-1]["label"] == "200+" and bins[-1]["color"] == "#a50000"
 
 
 # --------------------------------------------------------------------------- sources

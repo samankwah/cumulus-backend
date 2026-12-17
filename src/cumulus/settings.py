@@ -130,6 +130,9 @@ class SeasonalProfileConfig(BaseModel):
     native_zone: str
     onset_search_start_month: int
     onset_search_start_day: int
+    # Last day an onset may start (the 46-day map stops looking after it); None = to year end.
+    onset_search_end_month: int | None = None
+    onset_search_end_day: int | None = None
     onset_reference_month: int
     onset_reference_day: int
     onset_threshold_mm: float = 20.0
@@ -382,14 +385,24 @@ class ObservedRainConfig(BaseModel):
     artifact_dir: Path = DEFAULT_OBSERVED_ARTIFACT_DIR
     source_label: str = "IMERG late run (NASA GPM)"
     azure_sas_url: str | None = None
-    azure_prefix: str = "imerg-lr/processed/0p25/data/"
+    # Since late 2026 upstream writes rolling 24-hour totals every 6 hours (YYYY-MM-DD-HH.nc, global
+    # 0.25 deg, variable "total.accum", each stamp the *end* of its 24 hours); the 00 UTC file of day
+    # D+1 is day D's 00-24 UTC total. The old daily folder (0p25/) is gone.
+    azure_prefix: str = "imerg-lr/processed/0p25_from_native/data/"
     local_source_dir: Path | None = None
     raw_cache_dir: Path | None = None
     variable_aliases: list[str] = Field(
-        default_factory=lambda: ["precipitation", "precip", "precipitation_daily", "precip_24h", "precip_mm", "tp", "pr"]
+        default_factory=lambda: ["total.accum", "precipitation", "precip", "precipitation_daily", "precip_24h", "precip_mm", "tp", "pr"]
     )
     # Days kept in the artifact (covers the oldest forecast run kept, plus the spell look-back).
-    keep_days: int = 120
+    # A whole rainy season back (from 1 Feb to cessation), so the season tracker can find an onset in
+    # observed rain; also covers the oldest forecast run kept and the spell look-back.
+    keep_days: int = 330
+    # Below this an observed (IMERG) day is dry for the onset rule. IMERG's 0.25 deg cells spread
+    # light rain over many days: in 2026 it had 1 mm or more on 40 % of days where GMet's 50 gauges
+    # had 25 %; 3.4 mm matches the gauges' 1 mm wet-day frequency and removed an 18-day early bias
+    # in major-season onsets (replay of Feb-Nov 2026, gauges vs IMERG at the same spots).
+    onset_dry_day_mm: float = 3.4
     # A day counts as observed only when this share of the Ghana window has values.
     min_coverage: float = 0.95
     # Observed days before a run's start, used only to tell whether a spell was already running.

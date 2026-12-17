@@ -875,6 +875,10 @@ class SubseasonalLayerStats(BaseModel):
     share: float | None = None
     upcoming_share: float | None = None
     provisional_share: float | None = None
+    # Season tracker: % started before the run (observed) and % with no season open.
+    started_before_share: float | None = None
+    observed_share: float | None = None
+    out_of_season_share: float | None = None
 
 
 class SubseasonalLayerResponse(BaseModel):
@@ -959,6 +963,25 @@ class SubseasonalOnset(BaseModel):
     provisional: bool
     # Ensemble runs only: % of members with an onset inside the forecast (day is their median).
     probability: float | None = None
+    # Season tracker: "started" (observed) or "expected" (forecast); a negative day is before the run.
+    status: str | None = None
+    observed: bool = False
+
+
+class SubseasonalOnsetSeason(BaseModel):
+    """The rainy season a place is in during the run: onset is only searched inside it."""
+
+    zone: str  # "south" or "north" of 8 deg N
+    season: str | None = None  # seasonal profile key; None when the run is out of season
+    label: str | None = None
+    searched_from: date | None = None
+    searched_to: date | None = None
+    # Season tracker: the season's own dates, the last observed day used, and a false start.
+    season_start: date | None = None
+    season_end: date | None = None
+    observed_until: date | None = None
+    observed_source: str | None = None
+    false_start: date | None = None
 
 
 class SubseasonalSeriesResponse(BaseModel):
@@ -980,6 +1003,7 @@ class SubseasonalSeriesResponse(BaseModel):
     weeks: list[SubseasonalWeek]
     metrics: SubseasonalMetrics
     onset: SubseasonalOnset | None = None
+    onset_season: SubseasonalOnsetSeason | None = None
     spells: list[SubseasonalSpell]
     thresholds: SubseasonalThresholds
     guidance: str

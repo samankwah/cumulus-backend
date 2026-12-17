@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 import io
 import json
 from pathlib import Path
@@ -162,6 +162,72 @@ def test_onset_near_the_end_is_provisional_and_grids_work_per_cell():
     grid = np.stack([np.asarray(late), np.full(46, np.nan)], axis=1)
     days = metrics.onset(grid, **ONSET_RULE).day
     assert days[0] == 40 and np.isnan(days[1])
+
+
+def test_onset_calendar_follows_gmet_seasons(settings):
+    from cumulus.subseasonal import onset_seasons
+
+    calendar = onset_seasons.calendar_from_settings(settings)
+    assert calendar.northern_latitude == 8.0 and calendar.window_days == 3 and calendar.guard_days == 30
+
+    def season(day: date, zone: str) -> str | None:
+        found = calendar.season_on(day, zone)
+        return found.key if found else None
+
+    assert season(date(2027, 1, 31), "south") is None and season(date(2027, 2, 1), "south") == "southern_major"
+    assert season(date(2027, 4, 30), "south") == "southern_major" and season(date(2027, 5, 1), "south") is None
+    assert season(date(2027, 8, 14), "south") is None and season(date(2027, 8, 15), "south") == "southern_minor"
+    assert season(date(2026, 10, 7), "south") == "southern_minor" and season(date(2026, 10, 8), "south") is None
+    assert season(date(2026, 12, 10), "south") is None  # no onset in December
+    assert season(date(2027, 3, 14), "north") is None and season(date(2027, 3, 15), "north") == "northern_single"
+    assert season(date(2026, 6, 30), "north") == "northern_single" and season(date(2026, 7, 1), "north") is None
+    assert all(item.threshold_mm == 20 and item.guard_max_dry_days == 10 for item in calendar.seasons)
+
+    # A run from 1 Oct: the south may still start until 7 Oct, the north is out of season.
+    note = onset_seasons.search_note(calendar, date(2026, 10, 1), 46)
+    assert note == "South: searched 1 Oct–7 Oct · North: not in an onset season"
+    rules = onset_seasons.rules_for(calendar, date(2026, 10, 1), 46, np.array([5.6, 9.4]))
+    assert rules.allowed.shape == (46, 2)
+    assert rules.allowed[:7, 0].all() and not rules.allowed[7:, 0].any() and not rules.allowed[:, 1].any()
+    # A December run searches nowhere.
+    assert onset_seasons.search_note(calendar, date(2026, 12, 10), 46) == (
+        "South: not in an onset season · North: not in an onset season"
+    )
+
+
+def test_onset_only_starts_inside_the_season():
+    burst = np.zeros(20)
+    burst[[2, 12]] = 25.0  # a 25 mm day on days 3 and 13, rain every few days after
+    burst[[6, 10, 16, 19]] = 2.0
+    rule = {**ONSET_RULE}
+    assert int(metrics.onset(burst, **rule).day) == 3
+    allowed = np.arange(20) >= 10  # season opens on day 11
+    # Days 11-13 hold 27 mm: the onset is dated to day 11, the burst's first rain day in season.
+    assert int(metrics.onset(burst, **rule, allowed=allowed).day) == 11
+    assert int(metrics.onset(burst, **rule, allowed=np.zeros(20, dtype=bool)).day) == 0
+    # Per place: the same rain, one place in season and one not.
+    grid = np.stack([burst, burst], axis=1)
+    per_place = np.stack([np.ones(20, dtype=bool), allowed], axis=1)
+    assert metrics.onset(grid, **rule, allowed=per_place).day.tolist() == [3, 11]
+
+
+def test_onset_layer_says_when_a_run_is_out_of_season(settings, tmp_path):
+    winter = pd.Timestamp("2027-01-05T00:00:00")  # south from 1 Feb, north from 15 Mar
+    _make_run(tmp_path / "src", days=14, init=winter)
+    ingest_run(settings, LocalFolderSource(tmp_path / "src"))
+    from cumulus.main import app
+
+    client = TestClient(app)
+    layer = client.get("/subseasonal/layer", params={"layer": "onset", "aggregation": "total"}).json()
+    assert "South: out of season" in layer["legend"]["note"]
+    assert "North: out of season" in layer["legend"]["note"]
+    assert "South of 8°N: major season 1 Feb–30 Apr, minor season 15 Aug–7 Oct." in layer["description"]
+    point = client.get("/subseasonal/sample", params={"latitude": 5.6, "longitude": -0.2}).json()
+    assert point["onset"] is None
+    season = point["onset_season"]
+    assert {key: season[key] for key in ("zone", "season", "label", "searched_from", "searched_to")} == {
+        "zone": "south", "season": None, "label": None, "searched_from": None, "searched_to": None,
+    }
 
 
 def test_onset_legend_labels_weeks_with_dates():
@@ -485,13 +551,16 @@ def test_indicator_layers_support_daily_and_weekly_periods(client):
 def test_onset_layer_tiles_and_area_values(client):
     layer = client.get("/subseasonal/layer", params={"layer": "onset", "aggregation": "total"}).json()
     assert layer["aggregation"] == "total" and layer["legend"]["unit"] == "date"
-    assert layer["legend"]["bins"][1]["label"] == "25 Sep–1 Oct"
+    labels = [item["label"] for item in layer["legend"]["bins"]]
+    assert labels[:4] == ["Out of season", "Started before 25 Sep", "Not yet", "25 Sep–1 Oct"]
     # The fixture never reaches 20 mm in 3 days (15 mm on days 1-3), so nowhere has an onset.
     assert layer["stats"]["share"] == 0 and layer["stats"]["min"] is None
     tile = client.get(layer["tile_url"].replace("{z}", "7").replace("{x}", "63").replace("{y}", "61"))
     assert tile.status_code == 200 and tile.content.startswith(b"\x89PNG")
     values = client.get("/subseasonal/area-values", params={"level": "region", "layer": "onset", "aggregation": "total"}).json()
-    assert values["unit"] == "date" and values["values"]["Northern"] == 0
+    # Late September: the south is in its minor season (no onset yet), the north out of season.
+    assert values["unit"] == "date" and values["values"]["Greater Accra"] == 0
+    assert values["values"]["Northern"] == legends.OUT_OF_SEASON_VALUE
     assert client.get("/subseasonal/layer", params={"layer": "onset", "aggregation": "weekly"}).status_code == 422
 
     # By day (the default): nothing has started and nothing is coming, so every area reads "not in forecast".
@@ -499,7 +568,8 @@ def test_onset_layer_tiles_and_area_values(client):
     assert status["aggregation"] == "daily" and status["legend"]["unit"] == "days_to_onset"
     assert status["title"].startswith("Onset status") and status["stats"]["share"] == 0 and status["stats"]["upcoming_share"] == 0
     countdown = client.get("/subseasonal/area-values", params={"level": "region", "layer": "onset", "index": 5}).json()
-    assert countdown["values"]["Northern"] == legends.NO_ONSET
+    assert countdown["values"]["Greater Accra"] == legends.NO_ONSET
+    assert countdown["values"]["Northern"] == legends.OUT_OF_SEASON_COUNTDOWN
 
 
 def test_onset_countdown_reads_started_soon_and_none():
@@ -924,7 +994,7 @@ def test_observed_ingest_reads_imerg_daily_files(settings, tmp_path):
     for offset, value in enumerate([0.0, 2.0, 12.0]):
         _write_observed_day(raw, date(2026, 9, 25) + timedelta(days=offset), value)
     _write_observed_day(raw, date(2026, 9, 28), 4.0, holes=12)  # too much of Ghana missing
-    _write_observed_day(raw, date(2026, 3, 1), 9.0)  # outside the kept window
+    _write_observed_day(raw, date(2025, 9, 1), 9.0)  # outside the kept window (a season back)
     result = _ingest_observed(settings, raw)
     assert (result.first_date, result.last_date, result.days) == (date(2026, 9, 25), date(2026, 9, 28), 4)
     manifest = json.loads((Path(settings.subseasonal.observed.artifact_dir) / "manifest.json").read_text())
@@ -938,6 +1008,36 @@ def test_observed_ingest_reads_imerg_daily_files(settings, tmp_path):
     _write_observed_day(raw, date(2026, 9, 29), 1.5)
     added = _ingest_observed(settings, raw)
     assert added.last_date == date(2026, 9, 29) and added.new_dates == (date(2026, 9, 29),)
+
+
+def test_observed_ingest_reads_rolling_24_hour_files(settings, tmp_path):
+    """Upstream's layout since late 2026: a rolling 24-hour total every 6 hours, stamped with the end
+    of its 24 hours, on a global 0..360 grid; the 00 UTC file of day D+1 is day D."""
+    from cumulus.subseasonal import observed
+
+    raw = tmp_path / "imerg"
+    raw.mkdir()
+    latitudes = np.arange(20.0, -0.01, -0.25)
+    longitudes = np.arange(0.0, 360.0, 0.25)
+    west = longitudes >= 350  # -10..0 deg E
+    for stamp, value in [("2026-10-02-00", 7.0), ("2026-10-02-06", 99.0), ("2026-10-03-00", 3.0)]:
+        field = np.full((1, latitudes.size, longitudes.size), value, dtype=np.float32)
+        field[0][:, west] = value + 1  # west of 0 deg differs, to check the longitude wrap
+        dataset = xr.Dataset(
+            {"total.accum": (("time", "latitude", "longitude"), field, {"units": "mm"})},
+            coords={"time": [pd.Timestamp(stamp[:10]) + pd.Timedelta(hours=int(stamp[11:]))], "latitude": latitudes, "longitude": longitudes},
+        )
+        dataset.to_netcdf(raw / f"{stamp}.nc", engine="h5netcdf")
+    result = _ingest_observed(settings, raw)
+    # 06 UTC is skipped; each 00 UTC file is the day before.
+    assert (result.first_date, result.last_date, result.days) == (date(2026, 10, 1), date(2026, 10, 2), 2)
+    loaded = observed.load(settings.subseasonal.observed)
+    assert loaded.longitudes[0] < 0 < loaded.longitudes[-1]
+    west_col = int(np.argmin(np.abs(loaded.longitudes + 1.0)))
+    east_col = int(np.argmin(np.abs(loaded.longitudes - 1.0)))
+    assert float(np.nanmax(loaded.values[0][:, east_col])) == pytest.approx(7.0)
+    assert float(np.nanmax(loaded.values[0][:, west_col])) == pytest.approx(8.0)
+    assert float(np.nanmax(loaded.values[1])) == pytest.approx(4.0)
 
 
 def test_observed_files_named_by_date_without_a_time_coordinate(settings, tmp_path):
@@ -970,6 +1070,89 @@ def observed_client(settings, tmp_path):
     from cumulus.main import app
 
     return TestClient(app)
+
+
+def test_season_windows_prefix_and_encoding(settings):
+    from cumulus.subseasonal import onset_seasons, season_state
+
+    calendar = onset_seasons.calendar_from_settings(settings)
+    south = season_state.current_window(calendar, date(2026, 9, 25), 46, "south")
+    assert (south.season.key, south.start, south.end) == ("southern_minor", date(2026, 8, 15), date(2026, 10, 7))
+    assert season_state.current_window(calendar, date(2026, 9, 25), 46, "north") is None
+    # A run from 20 Jan: the south's major season opens inside it, on 1 Feb.
+    opening = season_state.current_window(calendar, date(2027, 1, 20), 46, "south")
+    assert (opening.season.key, opening.start) == ("southern_major", date(2027, 2, 1))
+    # Observed rain is needed back to the earliest open season's start (south: 15 Aug, 41 days).
+    assert season_state.prefix_days(calendar, date(2026, 9, 25), 46, 330) == 41
+    assert season_state.prefix_days(calendar, date(2026, 12, 10), 46, 330) == 0
+    # Encoding: timeline day 1 of a 41-day prefix is 41 days before the run; 42 is lead day 1.
+    encoded = season_state.encode(np.array([0.0, 1.0, 41.0, 42.0, 50.0, np.nan]), 41, np.zeros(6, dtype=bool))
+    assert encoded[:5].tolist() == [0.0, -41.0, -1.0, 1.0, 9.0] and np.isnan(encoded[5])
+    assert season_state.onset_date(date(2026, 9, 25), -1.0) == date(2026, 9, 24)
+    assert season_state.onset_date(date(2026, 9, 25), 1.0) == date(2026, 9, 25)
+    assert season_state.onset_date(date(2026, 9, 25), season_state.OUT_OF_SEASON) is None
+
+
+def test_observed_days_use_the_calibrated_dry_day_threshold(settings):
+    """IMERG drizzle (2 mm every day) is rain for a forecast day but dry for an observed one, so a
+    burst followed by 12 drizzly observed days fails the dry-spell check."""
+    from cumulus.subseasonal import onset_seasons, season_state
+
+    calendar = onset_seasons.calendar_from_settings(settings)
+    prefix = np.array([25.0] + [2.0] * 12 + [0.0] * 7)  # 20 observed days before the run
+    forecast = np.full(30, 8.0)  # 24 mm in 3 days
+    mask = season_state.season_mask(calendar, date(2026, 9, 25), 30, prefix.size, 5.6)
+    rule = dict(threshold_mm=20.0, window_days=3, guard_days=30, guard_max_dry_days=10, dry_threshold_mm=1.0)
+    plain = season_state.search(forecast, prefix, mask, **rule)
+    calibrated = season_state.search(forecast, prefix, mask, **rule, observed_dry_threshold_mm=3.4)
+    assert int(plain.day) == 1  # the burst on the first observed day
+    assert int(calibrated.day) > prefix.size  # only in the forecast
+
+
+@pytest.fixture()
+def season_client(settings, tmp_path):
+    """A run from 25 Sep with observed rain since the minor season opened (15 Aug): a 25 mm burst
+    on 18 Aug broken by 13 dry days (a false start), then the onset on 1 Sep (3 x 10 mm) with rain
+    every third day after it."""
+    _make_run(tmp_path / "src", days=14)
+    ingest_run(settings, LocalFolderSource(tmp_path / "src"))
+    raw = tmp_path / "imerg"
+    day = date(2026, 8, 15)
+    while day < date(2026, 9, 25):
+        if day == date(2026, 8, 18):
+            value = 25.0
+        elif date(2026, 9, 1) <= day <= date(2026, 9, 3):
+            value = 10.0
+        elif day > date(2026, 9, 3) and (day - date(2026, 9, 3)).days % 3 == 0:
+            value = 4.0
+        else:
+            value = 0.0
+        _write_observed_day(raw, day, value)
+        day += timedelta(days=1)
+    _ingest_observed(settings, raw)
+    from cumulus.main import app
+
+    return TestClient(app)
+
+
+def test_season_tracker_keeps_an_onset_observed_before_the_run(season_client):
+    point = season_client.get("/subseasonal/sample", params={"latitude": 5.6, "longitude": -0.2}).json()
+    onset = point["onset"]
+    assert onset["status"] == "started" and onset["observed"] is True
+    assert onset["date"] == "2026-09-01" and onset["day"] == -24
+    season = point["onset_season"]
+    assert season["season"] == "southern_minor" and season["searched_from"] == "2026-08-15"
+    assert season["observed_until"] == "2026-09-24" and season["false_start"] == "2026-08-18"
+    # Map: the south shows "started before 25 Sep", the north "out of season"; by day it has started.
+    values = season_client.get("/subseasonal/area-values", params={"level": "region", "layer": "onset", "aggregation": "total"}).json()
+    assert values["values"]["Greater Accra"] == -24 and values["values"]["Northern"] == legends.OUT_OF_SEASON_VALUE
+    countdown = season_client.get("/subseasonal/area-values", params={"level": "region", "layer": "onset", "index": 3}).json()
+    # Onset 1 Sep, shown day 3 (27 Sep): 26 days earlier.
+    assert countdown["values"]["Greater Accra"] == -26
+    layer = season_client.get("/subseasonal/layer", params={"layer": "onset", "aggregation": "total"}).json()
+    assert layer["stats"]["started_before_share"] > 0 and layer["stats"]["out_of_season_share"] > 0
+    north = season_client.get("/subseasonal/sample", params={"latitude": 9.4, "longitude": -0.85}).json()
+    assert north["onset"] is None and north["onset_season"]["season"] is None
 
 
 def test_observed_days_replace_the_forecast_in_every_member(observed_client):

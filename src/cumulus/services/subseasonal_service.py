@@ -31,6 +31,7 @@ from cumulus.api.errors import (
 from cumulus.settings import Settings, get_settings
 from cumulus.subseasonal import geomask, legends, metrics, store
 from cumulus.subseasonal import observed as observed_rain
+from cumulus.subseasonal import onset_seasons, season_state
 from cumulus.subseasonal.ingest import (
     ACTIVE_FILE_NAME,
     MANIFEST_FILE_NAME,
@@ -78,7 +79,8 @@ LAYERS: dict[str, dict[str, Any]] = {
         "label": "Onset",
         "description": (
             "First day with at least {onset_mm} mm of rain within {onset_window} days and no dry spell longer than "
-            "{onset_dry} days in the {onset_guard} days from then. Searched only inside this forecast."
+            "{onset_dry} days in the {onset_guard} days from then, inside the rainy season: {onset_seasons} "
+            "Searched only inside this forecast."
         ),
         "aggregations": ["daily", "total"],
     },
@@ -136,6 +138,8 @@ TILE_CACHE_SIZE = 2048
 TILE_STYLE_VERSION = 2
 # Prepared runs kept in memory (each ensemble run is tens of MB): enough to switch between models.
 PREPARED_RUNS = 6
+# The season tracker looks back at most this far for observed rain (a season opens at most ~10 months earlier).
+SEASON_HISTORY_DAYS = 330
 
 _LOAD_LOCK = RLock()
 # Prepared runs by cache key, so the runs list can reuse a run already in memory.
@@ -155,6 +159,7 @@ class PreparedRun:
     dry_spell_min_days: int
     wet_spell_min_days: int
     onset_rule: dict[str, float] = field(default_factory=dict)
+    onset_calendar: onset_seasons.OnsetCalendar | None = None
     extreme_rain_mm: float = 50.0
     # (member, day, lat, lon) mm for an ensemble run; None for a single run.
     members: np.ndarray | None = None
@@ -169,6 +174,11 @@ class PreparedRun:
     indicator_daily: dict[str, np.ndarray] = field(default_factory=dict)
     indicator_weekly: dict[str, np.ndarray] = field(default_factory=dict)
     onset: metrics.Onset | None = None
+    # Observed rain on the days before the run, back to when the places' current seasons opened
+    # (season tracker): (days, lat, lon), NaN where not observed; None when nothing is observed.
+    season_prefix: np.ndarray | None = None
+    # Observed days are dry for the onset rule below this (IMERG calibrated to GMet gauges).
+    observed_dry_day_mm: float | None = None
     # Onset of each area's mean rainfall, so map hover agrees with the drawer: {level: lead days}.
     area_onset: dict[str, np.ndarray] = field(default_factory=dict)
     land_weights: np.ndarray | None = None
@@ -260,12 +270,7 @@ def _run_key(settings: Settings, run_id: str) -> tuple[Any, ...]:
         float(config.wet_day_threshold_mm),
         int(config.dry_spell_min_days),
         int(config.wet_spell_min_days),
-        (
-            float(config.onset_threshold_mm),
-            int(config.onset_window_days),
-            int(config.onset_guard_days),
-            int(config.onset_guard_max_dry_days),
-        ),
+        onset_seasons.calendar_from_settings(settings),
         float(config.extreme_rain_mm),
         _observed_key(settings),
     )
@@ -277,14 +282,18 @@ def _observed_key(settings: Settings) -> tuple[Any, ...]:
     current = observed_rain.version(config)
     if not current:
         return ()
-    return (str(config.artifact_dir), current, float(config.min_coverage), int(config.lookback_days))
+    return (
+        str(config.artifact_dir), current, float(config.min_coverage), int(config.lookback_days), float(config.onset_dry_day_mm)
+    )
 
 
 def _observed_config(observed_key: tuple[Any, ...]):
     from cumulus.settings import ObservedRainConfig
 
-    artifact_dir, _version, min_coverage, lookback_days = observed_key
-    return ObservedRainConfig(artifact_dir=Path(artifact_dir), min_coverage=min_coverage, lookback_days=lookback_days)
+    artifact_dir, _version, min_coverage, lookback_days, onset_dry_day_mm = observed_key
+    return ObservedRainConfig(
+        artifact_dir=Path(artifact_dir), min_coverage=min_coverage, lookback_days=lookback_days, onset_dry_day_mm=onset_dry_day_mm
+    )
 
 
 @lru_cache(maxsize=PREPARED_RUNS)
@@ -296,7 +305,7 @@ def _load_run_cached(
     wet_threshold_mm: float,
     dry_spell_min_days: int,
     wet_spell_min_days: int,
-    onset_rule: tuple[float, int, int, int] = (20.0, 3, 30, 10),
+    onset_calendar: onset_seasons.OnsetCalendar | None = None,
     extreme_rain_mm: float = 50.0,
     observed_key: tuple[Any, ...] = (),
 ) -> PreparedRun:
@@ -334,7 +343,8 @@ def _load_run_cached(
         wet_threshold_mm=wet_threshold_mm,
         dry_spell_min_days=dry_spell_min_days,
         wet_spell_min_days=wet_spell_min_days,
-        onset_rule=dict(zip(("threshold_mm", "window_days", "guard_days", "guard_max_dry_days"), onset_rule)),
+        onset_rule=_onset_rule(onset_calendar),
+        onset_calendar=onset_calendar,
         extreme_rain_mm=extreme_rain_mm,
         members=members,
         observations=observations,
@@ -373,7 +383,14 @@ def _load_run_cached(
         for key, value in {"total": np.where(all_missing, np.nan, np.nansum(by_day, axis=0)), **member_counts}.items()
     }
     run.outlook["extreme_rain"] = _any_exceed_percent(by_day, extreme_rain_mm)
-    run.onset = _ensemble_onset(run, by_day)
+    if observed_key:
+        run.observed_dry_day_mm = float(_observed_config(observed_key).onset_dry_day_mm)
+    if run.onset_calendar is not None and observed_key:
+        days_before = season_state.prefix_days(run.onset_calendar, run.init_date, run.day_count, SEASON_HISTORY_DAYS)
+        run.season_prefix = observed_rain.history(
+            _observed_config(observed_key), run.init_date, days_before, run.latitudes, run.longitudes
+        )
+    run.onset = _ensemble_onset(run, by_day, run.latitudes[None, :, None], run.season_prefix)
     run.outlook["onset"] = run.onset.day.astype(np.float32)
     weights = geomask.area_weights(areas)
     run.land_weights = weights.land
@@ -388,7 +405,19 @@ def _load_run_cached(
         area_daily = np.divide(
             totals, sums, out=np.full((run.day_count, run.member_count, len(names)), np.nan), where=sums > 0
         )
-        run.area_onset[level] = _ensemble_onset(run, area_daily).day
+        # An area takes the season of its mean latitude (weighted by its share of each cell).
+        cell_latitudes = np.repeat(run.latitudes, run.longitudes.size)
+        area_latitudes = np.divide(matrix @ cell_latitudes, sums, out=np.full(len(names), np.nan), where=sums > 0)
+        area_prefix = None
+        if run.season_prefix is not None:
+            flat_prefix = np.nan_to_num(run.season_prefix.reshape(run.season_prefix.shape[0], -1).astype(float), nan=0.0)
+            known = np.isfinite(run.season_prefix.reshape(run.season_prefix.shape[0], -1)).astype(float)
+            weight = known @ np.ascontiguousarray(matrix.T, dtype=float)
+            area_prefix = np.divide(
+                flat_prefix @ np.ascontiguousarray(matrix.T, dtype=float), weight,
+                out=np.full((run.season_prefix.shape[0], len(names)), np.nan), where=weight > 0,
+            )
+        run.area_onset[level] = _ensemble_onset(run, area_daily, area_latitudes[None, :], area_prefix).day
     return run
 
 
@@ -420,25 +449,33 @@ def _any_exceed_percent(by_day: np.ndarray, threshold_mm: float) -> np.ndarray:
     return np.nanmean(np.where(missing, np.nan, hit * 100.0), axis=0).astype(np.float32)
 
 
-def _ensemble_onset(run: PreparedRun, by_day: np.ndarray) -> metrics.Onset:
+def _ensemble_onset(
+    run: PreparedRun, by_day: np.ndarray, latitude: np.ndarray | float, prefix: np.ndarray | None = None
+) -> metrics.Onset:
     """Onset per member, summarised by the median day with "no onset" ranked latest.
 
     A place has an onset when at least half of the members do. ``guard_days`` is recomputed from
     the median day, so "provisional" still means the dry-spell check ran past the forecast.
+    ``day`` uses the season tracker's encoding (``season_state``): negative = before the run.
     """
-    result = _onset(run, by_day)
+    result, days_before, out_of_season = _onset(run, by_day, latitude, prefix)
+    out_of_season = np.broadcast_to(out_of_season, result.day.shape)[0]
+    timeline = days_before + run.day_count
     if by_day.shape[1] == 1:
+        day = result.day[0]
         return metrics.Onset(
-            day=result.day[0],
+            day=season_state.encode(day, days_before, out_of_season),
             rain_mm=result.rain_mm[0],
             longest_dry_after=result.longest_dry_after[0],
             guard_days=result.guard_days[0],
         )
     day = median_onset_day(result.day)
     guard = float(run.onset_rule["guard_days"])
-    covered = np.where(day > 0, np.minimum(guard, run.day_count - day + 1), np.nan)
+    covered = np.where(day > 0, np.minimum(guard, timeline - day + 1), np.nan)
     empty = np.full(day.shape, np.nan)
-    return metrics.Onset(day=day, rain_mm=empty, longest_dry_after=empty, guard_days=covered)
+    return metrics.Onset(
+        day=season_state.encode(day, days_before, out_of_season), rain_mm=empty, longest_dry_after=empty, guard_days=covered
+    )
 
 
 def median_onset_day(days: np.ndarray) -> np.ndarray:
@@ -449,16 +486,56 @@ def median_onset_day(days: np.ndarray) -> np.ndarray:
     return np.where(missing, np.nan, np.where(np.isfinite(median), median, 0.0))
 
 
-def _onset(run: PreparedRun, values: np.ndarray) -> metrics.Onset:
+def _onset_rule(calendar: onset_seasons.OnsetCalendar | None) -> dict[str, float]:
+    """The rule's numbers (the same in every season), for descriptions and the provisional flag."""
+    if calendar is None:
+        return {"threshold_mm": 20.0, "window_days": 3, "guard_days": 30, "guard_max_dry_days": 10}
+    season = calendar.seasons[0]
+    return {
+        "threshold_mm": season.threshold_mm,
+        "window_days": season.window_days,
+        "guard_days": season.guard_days,
+        "guard_max_dry_days": season.guard_max_dry_days,
+    }
+
+
+def _onset(
+    run: PreparedRun, values: np.ndarray, latitude: np.ndarray | float, prefix: np.ndarray | None = None
+) -> tuple[metrics.Onset, int, np.ndarray]:
+    """Onset in ``values`` (day, *places), searched from when each place's season opened.
+
+    ``latitude`` broadcasts against the places and picks each place's season (south or north of
+    8 deg N); ``prefix`` is the observed rain on the days before the run (oldest first), without a
+    member axis. Returns the result in timeline days (prefix + forecast, 1-based, 0 = none), the
+    prefix length, and which places have no season open during the run.
+    """
     rule = run.onset_rule
-    return metrics.onset(
+    values = np.asarray(values, dtype=float)
+    if run.onset_calendar is None:
+        result = metrics.onset(
+            values,
+            threshold_mm=float(rule["threshold_mm"]),
+            window_days=int(rule["window_days"]),
+            guard_days=int(rule["guard_days"]),
+            guard_max_dry_days=int(rule["guard_max_dry_days"]),
+            dry_threshold_mm=run.wet_threshold_mm,
+        )
+        return result, 0, np.zeros(np.shape(latitude), dtype=bool)
+    days_before = 0 if prefix is None else int(prefix.shape[0])
+    mask = season_state.season_mask(run.onset_calendar, run.init_date, values.shape[0], days_before, latitude)
+    result = season_state.search(
         values,
+        prefix,
+        mask,
         threshold_mm=float(rule["threshold_mm"]),
         window_days=int(rule["window_days"]),
         guard_days=int(rule["guard_days"]),
-        guard_max_dry_days=int(rule["guard_max_dry_days"]),
+        guard_max_dry_days=float(rule["guard_max_dry_days"]),
         dry_threshold_mm=run.wet_threshold_mm,
+        observed_dry_threshold_mm=run.observed_dry_day_mm,
+        observed_in_run=run.observed_days,
     )
+    return result, days_before, mask.out_of_season
 
 
 def _indicator_fields(
@@ -540,6 +617,7 @@ class _SummaryView:
     extreme_rain_mm: float = 50.0
     member_count: int = 1
     observed_through: date | None = None
+    onset_calendar: onset_seasons.OnsetCalendar | None = None
 
     @property
     def init_date(self) -> date:
@@ -557,7 +635,7 @@ def _summary_view(settings: Settings, run_id: str) -> _SummaryView:
             return _SummaryView(
                 cached.run_id, cached.manifest, cached.init_time, cached.day_count, cached.windows, daily_mean, weekly_mean,
                 cached.wet_threshold_mm, cached.dry_spell_min_days, cached.wet_spell_min_days, cached.onset_rule,
-                cached.extreme_rain_mm, cached.member_count, cached.observed_through,
+                cached.extreme_rain_mm, cached.member_count, cached.observed_through, cached.onset_calendar,
             )
         manifest, init_time, daily_mean, windows, weekly_mean, observed_through = _national_means_cached(
             str(run_dir),
@@ -566,18 +644,15 @@ def _summary_view(settings: Settings, run_id: str) -> _SummaryView:
             str(config.artifact_dir),
             _observed_key(settings),
         )
+    calendar = onset_seasons.calendar_from_settings(settings)
     return _SummaryView(
         str(manifest["run_id"]), manifest, init_time, int(daily_mean.size), windows, daily_mean, weekly_mean,
         float(config.wet_day_threshold_mm), int(config.dry_spell_min_days), int(config.wet_spell_min_days),
-        {
-            "threshold_mm": float(config.onset_threshold_mm),
-            "window_days": int(config.onset_window_days),
-            "guard_days": int(config.onset_guard_days),
-            "guard_max_dry_days": int(config.onset_guard_max_dry_days),
-        },
+        _onset_rule(calendar),
         float(config.extreme_rain_mm),
         int(manifest.get("members") or 1),
         observed_through,
+        calendar,
     )
 
 
@@ -863,8 +938,14 @@ def spell_fields(run: PreparedRun, kind: str, length: int) -> dict[str, np.ndarr
 
 
 def onset_countdown(onset_day: np.ndarray, day: int) -> np.ndarray:
-    """Days from ``day`` until onset (<= 0: already started), NO_ONSET where none is forecast."""
-    values = np.where(onset_day > 0, onset_day - day, legends.NO_ONSET)
+    """Days from ``day`` until onset (<= 0: already started), NO_ONSET where none is forecast,
+    OUT_OF_SEASON_COUNTDOWN where no season is open. ``onset_day`` is season-encoded: a negative
+    value is an onset before the run, so it has started."""
+    onset_day = np.asarray(onset_day, dtype=float)
+    out = onset_day == season_state.OUT_OF_SEASON
+    # A negative value v is the date first_day + v, i.e. lead day v + 1 (v = -1 is lead day 0).
+    values = np.where(onset_day > 0, onset_day - day, np.where(onset_day < 0, onset_day + 1 - day, legends.NO_ONSET))
+    values = np.where(out, legends.OUT_OF_SEASON_COUNTDOWN, values)
     return np.where(np.isnan(onset_day), np.nan, values).astype(np.float32)
 
 
@@ -1033,16 +1114,22 @@ def _onset_progress(run: PreparedRun) -> list[float]:
     weights = run.land_weights
     total = float(weights.sum())
     day = np.nan_to_num(run.onset.day)
+    found = (day != 0) & (day != season_state.OUT_OF_SEASON)
     if total <= 0:
         return [0.0] * run.day_count
-    return [round(100 * float(weights[(day > 0) & (day <= lead)].sum()) / total, 1) for lead in range(1, run.day_count + 1)]
+    return [round(100 * float(weights[found & (day <= lead)].sum()) / total, 1) for lead in range(1, run.day_count + 1)]
 
 
 def _legend_for(run: PreparedRun, selection: LayerSelection) -> legends.Legend:
     if selection.layer == "onset":
-        if selection.aggregation == "daily":
-            return legends.ONSET_COUNTDOWN
-        return _onset_legend(run.init_date, run.day_count)
+        legend = legends.ONSET_COUNTDOWN if selection.aggregation == "daily" else _onset_legend(run.init_date, run.day_count)
+        if run.onset_calendar is None:
+            return legend
+        observed_until = run.observed_through
+        if observed_until is None and run.season_prefix is not None:
+            observed_until = _observed_until(run, np.where(np.isfinite(run.season_prefix).any(axis=(1, 2)), 0.0, np.nan))
+        note = season_state.tracker_note(run.onset_calendar, run.init_date, run.day_count, observed_until)
+        return replace(legend, note=f"{legend.note} · {note}" if legend.note else note)
     if selection.stat == "chance":
         return legends.RAIN_CHANCE
     if selection.layer in SPELL_LAYERS:
@@ -1098,7 +1185,7 @@ def _extreme_flag_legend(threshold_mm: float, period: str) -> legends.Legend:
 
 @lru_cache(maxsize=8)
 def _onset_legend(init_date: date, day_count: int) -> legends.Legend:
-    return legends.onset_legend(init_date, day_count)
+    return legends.onset_legend(init_date, day_count, tracked=True)
 
 
 def _onset_stats(run: PreparedRun, as_of: int | None = None) -> dict[str, Any]:
@@ -1111,9 +1198,11 @@ def _onset_stats(run: PreparedRun, as_of: int | None = None) -> dict[str, Any]:
     weights = run.land_weights
     total = float(weights.sum())
     day = run.onset.day
-    found = np.nan_to_num(day) > 0
+    known = np.nan_to_num(day)
+    before = (known < 0) & (known != season_state.OUT_OF_SEASON)  # started before the run
+    found = (known > 0) | before
     provisional = found & (np.nan_to_num(run.onset.guard_days, nan=0) < run.onset_rule["guard_days"])
-    on_land = found & (weights > 0)
+    on_land = (known > 0) & (weights > 0)  # the date range is of onsets inside the forecast
 
     def _share(mask: np.ndarray) -> float | None:
         return _round(100 * float(weights[mask].sum()) / total) if total > 0 else None
@@ -1127,6 +1216,11 @@ def _onset_stats(run: PreparedRun, as_of: int | None = None) -> dict[str, Any]:
         "share": _share(started),
         "upcoming_share": _share(upcoming) if as_of is not None else None,
         "provisional_share": _share(provisional),
+        # Season tracker: started before the run; started in observed rain (before the run or on
+        # its elapsed, observed days); and no season open.
+        "started_before_share": _share(before),
+        "observed_share": _share(before | ((known >= 1) & (known <= run.observed_days))),
+        "out_of_season_share": _share(known == season_state.OUT_OF_SEASON),
     }
 
 
@@ -1278,7 +1372,10 @@ def sample_point(
     cell_weights[row * run.longitudes.size + col] = 1.0
     lookback = None if run.lookback is None else run.lookback[:, row, col].astype(float)
     forecast = None if run.forecast_daily is None else run.forecast_daily[:, row, col].astype(float)
-    payload = _series_payload(run, series, member_series, lookback=lookback, forecast=forecast)
+    prefix = None if run.season_prefix is None else run.season_prefix[:, row, col].astype(float)
+    payload = _series_payload(
+        run, series, member_series, lookback=lookback, forecast=forecast, latitude=float(run.latitudes[row]), prefix=prefix
+    )
     _attach_local_chances(run, payload, cell_weights)
     return {
         "kind": "point",
@@ -1329,8 +1426,23 @@ def sample_area(
     def _area_mean(values: np.ndarray | None) -> np.ndarray | None:
         return None if values is None else values.reshape(values.shape[0], -1).astype(float) @ weights / total_weight
 
+    def _area_mean_observed(values: np.ndarray | None) -> np.ndarray | None:
+        """Like _area_mean, over the cells observed each day (NaN where none is)."""
+        if values is None:
+            return None
+        flat = values.reshape(values.shape[0], -1).astype(float)
+        known = np.isfinite(flat).astype(float) @ weights
+        return np.divide(np.nan_to_num(flat, nan=0.0) @ weights, known, out=np.full(flat.shape[0], np.nan), where=known > 0)
+
+    area_latitude = float(np.repeat(run.latitudes, run.longitudes.size) @ weights / total_weight)
     payload = _series_payload(
-        run, series, member_series, lookback=_area_mean(run.lookback), forecast=_area_mean(run.forecast_daily)
+        run,
+        series,
+        member_series,
+        lookback=_area_mean(run.lookback),
+        forecast=_area_mean(run.forecast_daily),
+        latitude=area_latitude,
+        prefix=_area_mean_observed(run.season_prefix),
     )
     _attach_local_chances(run, payload, weights)
     return {
@@ -1445,6 +1557,8 @@ def _series_payload(
     *,
     lookback: np.ndarray | None = None,
     forecast: np.ndarray | None = None,
+    latitude: float,
+    prefix: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Daily and weekly series, outlook counts, spells and onset for one place.
 
@@ -1456,7 +1570,8 @@ def _series_payload(
     """
     if member_series is not None and member_series.shape[0] > 1:
         payload = _ensemble_series_payload(
-            run, np.asarray(series, dtype=float), np.asarray(member_series, dtype=float), lookback=lookback
+            run, np.asarray(series, dtype=float), np.asarray(member_series, dtype=float), lookback=lookback, latitude=latitude,
+            prefix=prefix,
         )
         return _mark_observed(run, payload, forecast)
     series = np.asarray(series, dtype=float)
@@ -1502,7 +1617,8 @@ def _series_payload(
             "max_day": int(np.nanargmax(series)) + 1 if series.size else None,
             "extreme_days": float(extreme.sum()),
         },
-        "onset": _onset_payload(run, series),
+        "onset": _onset_payload(run, series, latitude, prefix),
+        "onset_season": _onset_season_payload(run, latitude, prefix),
         "spells": [_spell_payload(run, spell, series) for spell in spells],
         "thresholds": _thresholds(run),
         "guidance": GUIDANCE,
@@ -1527,7 +1643,13 @@ def _mark_observed(run: PreparedRun, payload: dict[str, Any], forecast: np.ndarr
 
 
 def _ensemble_series_payload(
-    run: PreparedRun, series: np.ndarray, member_series: np.ndarray, *, lookback: np.ndarray | None = None
+    run: PreparedRun,
+    series: np.ndarray,
+    member_series: np.ndarray,
+    *,
+    lookback: np.ndarray | None = None,
+    latitude: float,
+    prefix: np.ndarray | None = None,
 ) -> dict[str, Any]:
     by_day = member_series.T  # (day, member)
     member_count = by_day.shape[1]
@@ -1615,7 +1737,8 @@ def _ensemble_series_payload(
             "max_day": max_day,
             "extreme_days": _round(float(extreme.sum(axis=0).mean())),
         },
-        "onset": _ensemble_onset_payload(run, by_day),
+        "onset": _ensemble_onset_payload(run, by_day, latitude, prefix),
+        "onset_season": _onset_season_payload(run, latitude, prefix),
         "spells": spells,
         "thresholds": _thresholds(run),
         "guidance": _guidance(member_count),
@@ -1675,38 +1798,123 @@ def _spell_payload(run: PreparedRun, spell: metrics.Spell, series: np.ndarray) -
     }
 
 
-def _onset_payload(run: PreparedRun, series: np.ndarray) -> dict[str, Any] | None:
-    result = _onset(run, series)
-    day = float(result.day)
-    if not math.isfinite(day) or day <= 0:
+def _observed_until(run: PreparedRun, prefix: np.ndarray | None) -> date | None:
+    """Last day with observed rain at this place: inside the run if any of it is observed, else the prefix."""
+    through = run.observed_through
+    if through is not None:
+        return through
+    if prefix is None:
+        return None
+    observed = np.nonzero(np.isfinite(np.asarray(prefix, dtype=float)))[0]
+    if observed.size == 0:
+        return None
+    return run.init_date - timedelta(days=int(prefix.shape[0] - observed[-1]))
+
+
+def _onset_status(run: PreparedRun, encoded: float, prefix: np.ndarray | None) -> tuple[str, bool]:
+    """(status, observed) for one place's season-encoded onset value."""
+    if encoded == season_state.OUT_OF_SEASON:
+        return "out_of_season", False
+    when = season_state.onset_date(run.init_date, encoded)
+    if when is None:
+        return "not_yet", False
+    until = _observed_until(run, prefix)
+    observed = until is not None and when <= until
+    return ("started" if observed else "expected"), observed
+
+
+def _onset_season_payload(run: PreparedRun, latitude: float, prefix: np.ndarray | None = None) -> dict[str, Any] | None:
+    """This place's season during the run: which one, the days searched, and a false start if any.
+
+    None when the calendar is off. The season tracker searches from the day the season opened
+    (``searched_from``), observed rain first; ``observed_until`` is the last observed day used.
+    """
+    calendar = run.onset_calendar
+    if calendar is None:
+        return None
+    zone = calendar.zone_of(latitude)
+    window = season_state.current_window(calendar, run.init_date, run.day_count, zone)
+    last_day = run.init_date + timedelta(days=run.day_count - 1)
+    days_before = 0 if prefix is None else int(prefix.shape[0])
+    searched_from = None
+    searched_to = None
+    false_start = None
+    if window is not None:
+        earliest = run.init_date - timedelta(days=days_before)
+        searched_from = max(window.start, earliest)
+        searched_to = min(window.end, last_day)
+        if prefix is not None and days_before:
+            mask = season_state.season_mask(calendar, run.init_date, run.day_count, days_before, latitude)
+            rule = run.onset_rule
+            found = season_state.false_start(
+                np.asarray(prefix, dtype=float),
+                mask.allowed[:days_before],
+                threshold_mm=float(rule["threshold_mm"]),
+                window_days=int(rule["window_days"]),
+                guard_days=int(rule["guard_days"]),
+                guard_max_dry_days=float(rule["guard_max_dry_days"]),
+                dry_threshold_mm=run.wet_threshold_mm,
+            )
+            if found is not None:
+                false_start = run.init_date - timedelta(days=days_before - found)
+    return {
+        "zone": zone,
+        "season": window.season.key if window else None,
+        "label": window.season.label if window else None,
+        "season_start": window.start if window else None,
+        "season_end": window.end if window else None,
+        "searched_from": searched_from,
+        "searched_to": searched_to,
+        "observed_until": _observed_until(run, prefix) if window else None,
+        "observed_source": run.observations.source_label if run.observations is not None else (
+            "IMERG late run (NASA GPM)" if prefix is not None else None
+        ),
+        "false_start": false_start,
+    }
+
+
+def _onset_payload(run: PreparedRun, series: np.ndarray, latitude: float, prefix: np.ndarray | None = None) -> dict[str, Any] | None:
+    result, days_before, out_of_season = _onset(run, series, latitude, prefix)
+    encoded = float(season_state.encode(result.day, days_before, out_of_season))
+    status, observed = _onset_status(run, encoded, prefix)
+    if status in ("out_of_season", "not_yet"):
         return None
     guard_days = int(result.guard_days)
     return {
-        "day": int(day),
-        "date": metrics.rain_day(run.init_date, int(day)),
+        "day": int(encoded),
+        "date": season_state.onset_date(run.init_date, encoded),
         "rain_mm": _round(float(result.rain_mm)),
         "longest_dry_after": int(result.longest_dry_after),
         "guard_days": guard_days,
         "provisional": guard_days < int(run.onset_rule["guard_days"]),
+        "status": status,
+        "observed": observed,
     }
 
 
-def _ensemble_onset_payload(run: PreparedRun, by_day: np.ndarray) -> dict[str, Any] | None:
+def _ensemble_onset_payload(
+    run: PreparedRun, by_day: np.ndarray, latitude: float, prefix: np.ndarray | None = None
+) -> dict[str, Any] | None:
     """The members' median onset day, if at least half of them have one, and the share that do."""
-    result = _onset(run, by_day)
+    result, days_before, out_of_season = _onset(run, by_day, latitude, prefix)
     found = np.nan_to_num(result.day) > 0
     day = float(median_onset_day(result.day))
-    if not math.isfinite(day) or day <= 0:
+    encoded = float(season_state.encode(np.asarray(day), days_before, np.asarray(out_of_season)))
+    status, observed = _onset_status(run, encoded, prefix)
+    if status in ("out_of_season", "not_yet"):
         return None
-    guard_days = int(min(float(run.onset_rule["guard_days"]), run.day_count - day + 1))
+    timeline = days_before + run.day_count
+    guard_days = int(min(float(run.onset_rule["guard_days"]), timeline - day + 1))
     return {
-        "day": int(day),
-        "date": metrics.rain_day(run.init_date, int(day)),
+        "day": int(encoded),
+        "date": season_state.onset_date(run.init_date, encoded),
         "rain_mm": _round(float(np.nanmedian(result.rain_mm[found]))) if found.any() else None,
         "longest_dry_after": None,
         "guard_days": guard_days,
         "provisional": guard_days < int(run.onset_rule["guard_days"]),
         "probability": _round(float(found.mean() * 100), 0),
+        "status": status,
+        "observed": observed,
     }
 
 
@@ -1828,8 +2036,13 @@ def _describe(template: str, run: Any) -> str:
         onset_window=int(run.onset_rule["window_days"]),
         onset_guard=int(run.onset_rule["guard_days"]),
         onset_dry=int(run.onset_rule["guard_max_dry_days"]),
+        onset_seasons=_seasons_text(getattr(run, "onset_calendar", None)),
         extreme=_fmt(float(run.extreme_rain_mm)),
     )
+
+
+def _seasons_text(calendar: onset_seasons.OnsetCalendar | None) -> str:
+    return onset_seasons.season_summary(calendar) if calendar is not None else "any time of year."
 
 
 def _fmt(value: float) -> str:

@@ -167,7 +167,7 @@ subseasonal:
       downscaling: unet
       downscaling_label: UNet
       sas_secret: ITALYNORTH_SAS_URL
-      live: {src: aurora, model_dir: model_unet_precip_output_residual_fs128, ckpt_prefix: ckpt-unet-722-, variable: total_precipitation_24h_acc_imerg}
+      live: {src: aurora, model_dir: model_unet_surface_precip_output_residual_fs128, ckpt_prefix: ckpt-unet-fs128-, variable: total_precipitation_24h_acc_imerg}
       description: Microsoft Aurora with the precipitation head calibrated to IMERG, downscaled to 0.1° with a deterministic UNet.
       provenance: &unet_provenance {model_type: unet}
     aurora_imerg_diffusion:
@@ -213,7 +213,7 @@ subseasonal:
       downscaling: unet
       downscaling_label: UNet
       sas_secret: ITALYNORTH_SAS_URL
-      live: {src: aurora, model_dir: model_unet_precip_output_residual_fs128, ckpt_prefix: ckpt-unet-722-, variable: total_precipitation_24h_acc_era5}
+      live: {src: aurora, model_dir: model_unet_surface_precip_output_residual_fs128, ckpt_prefix: ckpt-unet-fs128-, variable: total_precipitation_24h_acc_era5}
       description: Microsoft Aurora with the precipitation head calibrated to ERA5, downscaled to 0.1° with a deterministic UNet.
       provenance: *unet_provenance
     aurora_era5_diffusion:
@@ -259,7 +259,7 @@ subseasonal:
       downscaling: unet
       downscaling_label: UNet
       sas_secret: ITALYNORTH_SAS_URL
-      live: {src: ifs, model_dir: model_unet_precip_output_residual_fs128, ckpt_prefix: ckpt-unet-722-, variable: total_precipitation_24h_acc}
+      live: {src: ifs, model_dir: model_unet_surface_precip_output_residual_fs128, ckpt_prefix: ckpt-unet-fs128-, variable: total_precipitation_24h_acc}
       description: ECMWF IFS extended range, downscaled to 0.1° with a deterministic UNet.
       provenance: *unet_provenance
     ifs_diffusion:

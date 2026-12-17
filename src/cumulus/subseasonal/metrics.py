@@ -219,11 +219,12 @@ class Onset:
 def onset(
     values: np.ndarray,
     *,
-    threshold_mm: float,
+    threshold_mm: float | np.ndarray,
     window_days: int,
     guard_days: int,
-    guard_max_dry_days: int,
-    dry_threshold_mm: float,
+    guard_max_dry_days: float | np.ndarray,
+    dry_threshold_mm: float | np.ndarray,
+    allowed: np.ndarray | None = None,
 ) -> Onset:
     """First rain day from which ``threshold_mm`` falls within ``window_days`` days, with no dry
     spell longer than ``guard_max_dry_days`` in the ``guard_days`` days from that day.
@@ -231,16 +232,33 @@ def onset(
     Mirrors the seasonal onset rule, searched only inside the forecast, with no fallback: a cell
     where no day qualifies has no onset. Rain is never negative, so "within at most N days" is the
     same test as an N-day sum.
+
+    ``allowed`` (day, *cells), when given, says on which days an onset may start in each cell (its
+    rainy season is open); ``threshold_mm``, ``guard_max_dry_days`` and ``dry_threshold_mm`` may
+    vary the same way (e.g. a higher dry-day threshold on satellite-observed days).
     """
     values = np.asarray(values, dtype=float)
     days = values.shape[0]
     cell_shape = values.shape[1:]
+
+    def per_day(value: float | np.ndarray | None, fill: float | bool) -> np.ndarray:
+        if value is None:
+            return np.full((days, int(np.prod(cell_shape, dtype=int))), fill)
+        array = np.asarray(value)
+        if array.ndim:
+            # (day, *fewer cell axes): pad on the right so the day axis lines up with the values' day axis.
+            array = array.reshape(array.shape + (1,) * (1 + len(cell_shape) - array.ndim))
+        return np.broadcast_to(array, (days, *cell_shape)).reshape(days, -1)
+
+    allowed_by_day = per_day(allowed, True).astype(bool)
+    threshold_by_day = np.nan_to_num(per_day(threshold_mm, np.nan).astype(float), nan=np.inf)
+    max_dry_by_day = np.nan_to_num(per_day(guard_max_dry_days, np.nan).astype(float), nan=-1.0)
     # Cells flattened to one axis, so a single series (shape (day,)) works like a grid.
     values = values.reshape(days, -1)
     window_days = max(int(window_days), 1)
     guard_days = max(int(guard_days), 1)
     rain = np.nan_to_num(values, nan=0.0)
-    dry = dry_mask(values, dry_threshold_mm)
+    dry = dry_mask(values, per_day(dry_threshold_mm, np.nan).astype(float) if np.ndim(dry_threshold_mm) else dry_threshold_mm)
     all_missing = np.all(np.isnan(values), axis=0)
 
     shape = values.shape[1:]
@@ -253,14 +271,14 @@ def onset(
         total = rain[start : start + window_days].sum(axis=0)
         end = min(start + guard_days, days)
         # The window opens on a rain day, so the onset date is the first rainy day of the burst.
-        candidate = ~found & ~dry[start] & (total >= threshold_mm)
+        candidate = ~found & allowed_by_day[start] & ~dry[start] & (total >= threshold_by_day[start])
         if not candidate.any():
             continue
         # The dry-spell guard only for the cells that passed the rain test: few do on any one day,
         # and checking every cell for every start day made this quadratic in the run length.
         where = np.nonzero(candidate)
         longest_found = run_lengths(dry[start:end][(slice(None), *where)]).max(axis=0)
-        passed = longest_found <= guard_max_dry_days
+        passed = longest_found <= max_dry_by_day[start][where]
         if not passed.any():
             continue
         hit = tuple(axis[passed] for axis in where)

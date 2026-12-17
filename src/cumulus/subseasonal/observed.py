@@ -52,6 +52,28 @@ MARGIN_DEGREES = 0.5
 # The part of the window whose coverage decides whether a day counts as observed (Ghana itself).
 GHANA_BOX = {"latitude": (4.5, 11.25), "longitude": (-3.3, 1.25)}
 DATE_IN_NAME = re.compile(r"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
+# Rolling 24-hour totals stamped with the hour their 24 hours end (YYYY-MM-DD-HH.nc): only the 00 UTC
+# stamp is a calendar day, the day before it.
+ROLLING_NAME = re.compile(r"(?<!\d)(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])-([01]\d|2[0-3])\.nc$")
+
+
+def _rolling_stamp(name: str) -> tuple[date, int] | None:
+    """(date, hour) of a rolling 24-hour file's end stamp, or None for any other file."""
+    match = ROLLING_NAME.search(Path(name).name)
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3))), int(match.group(4))
+    except ValueError:
+        return None
+
+
+def _file_day(name: str) -> date | None:
+    """The calendar day a file holds, from its name: a rolling 00 UTC file holds the day before."""
+    rolling = _rolling_stamp(name)
+    if rolling is not None:
+        return rolling[0] - timedelta(days=1)
+    return _date_in_name(name)
 
 
 class ObservedError(RuntimeError):
@@ -218,6 +240,61 @@ def _for_run_cached(
     )
 
 
+def history(
+    config: ObservedRainConfig,
+    first_day: date,
+    days: int,
+    latitudes: np.ndarray,
+    longitudes: np.ndarray,
+) -> np.ndarray | None:
+    """Observed rain on the ``days`` days before ``first_day``, on the forecast grid (oldest first).
+
+    Days without a usable observation are NaN (neither wet nor dry for the onset rule). None when
+    nothing at all is observed in that span.
+    """
+    if days <= 0:
+        return None
+    observed = load(config)
+    if observed is None or not observed.dates:
+        return None
+    return _history_cached(
+        observed.version,
+        str(config.artifact_dir),
+        first_day,
+        int(days),
+        tuple(np.round(latitudes, 5)),
+        tuple(np.round(longitudes, 5)),
+        float(config.min_coverage),
+    )
+
+
+@lru_cache(maxsize=16)
+def _history_cached(
+    observed_version: str,
+    artifact_dir: str,
+    first_day: date,
+    days: int,
+    latitudes: tuple[float, ...],
+    longitudes: tuple[float, ...],
+    min_coverage: float,
+) -> np.ndarray | None:
+    observed = load(ObservedRainConfig(artifact_dir=Path(artifact_dir)))
+    if observed is None:
+        return None
+    usable = {day: position for position, day in enumerate(observed.dates) if observed.coverage.get(day, 1.0) >= min_coverage}
+    wanted = [first_day - timedelta(days=offset) for offset in range(days, 0, -1)]
+    present = [(slot, usable[day]) for slot, day in enumerate(wanted) if day in usable]
+    if not present:
+        return None
+    grid_lat = np.asarray(latitudes, dtype=float)
+    grid_lon = np.asarray(longitudes, dtype=float)
+    values = np.full((days, grid_lat.size, grid_lon.size), np.nan, dtype=np.float32)
+    regridded = _regrid(observed, [position for _, position in present], grid_lat, grid_lon)
+    values[[slot for slot, _ in present]] = regridded
+    values.setflags(write=False)
+    return values
+
+
 def _regrid(observed: ObservedDaily, positions: list[int], latitudes: np.ndarray, longitudes: np.ndarray) -> np.ndarray:
     """Observed days onto the forecast grid: bilinear, with the nearest value at the window's edge."""
     if not positions:
@@ -346,12 +423,13 @@ def ingest(settings: Settings, source: Any, *, today: date | None = None, force:
     today = today or datetime.now(UTC).date()
     oldest = today - timedelta(days=int(config.keep_days))
 
-    files = source.list_files()
+    # Rolling 24-hour files: only the 00 UTC one of each day is a whole calendar day.
+    files = [item for item in source.list_files() if (rolling := _rolling_stamp(item.name)) is None or rolling[1] == 0]
     # Skip files already folded in and, where the name carries a date, files outside the window.
     pending = [
         item
         for item in files
-        if known.get(item.name, -1) != item.size and not ((named := _date_in_name(item.name)) and named < oldest)
+        if known.get(item.name, -1) != item.size and not ((named := _file_day(item.name)) and named < oldest)
     ]
     existing = load(config) if previous else None
     days: dict[date, np.ndarray] = {}
@@ -400,7 +478,9 @@ def _read_observed_file(
         dataset = _normalize(dataset)
         field = dataset[variable]
         factor = _to_mm_per_day(str(field.attrs.get("units", "mm")))
-        stamps = _dates(dataset, field, name)
+        rolling = _rolling_stamp(name)
+        # A rolling file's time is the end of its 24 hours (00 UTC of the next day): date it by its name.
+        stamps = [rolling[0] - timedelta(days=1)] if rolling is not None else _dates(dataset, field, name)
         if "time" not in field.dims:
             field = field.expand_dims("time")
         extra = set(field.dims) - {"time", "latitude", "longitude"}
@@ -439,7 +519,11 @@ def _normalize(dataset: xr.Dataset) -> xr.Dataset:
             rename[name] = "latitude"
         elif lowered in {"lon", "x"}:
             rename[name] = "longitude"
-    return dataset.rename(rename) if rename else dataset
+    dataset = dataset.rename(rename) if rename else dataset
+    if "longitude" in dataset.coords and float(dataset["longitude"].max()) > 180:
+        # 0..360 grids (global IMERG): to -180..180 so Ghana (around 0 deg) is one slice.
+        dataset = dataset.assign_coords(longitude=((dataset["longitude"] + 180) % 360) - 180).sortby("longitude")
+    return dataset
 
 
 def _dates(dataset: xr.Dataset, field: xr.DataArray, name: str) -> list[date]:

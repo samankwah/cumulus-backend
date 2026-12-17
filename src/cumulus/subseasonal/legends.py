@@ -231,16 +231,31 @@ WET_SPELL_DAYS_WEEKLY = Legend(
 
 
 # Onset date: early onsets deep green, late ones pale yellow; grey where the window has no onset.
+_STARTED_COLOR = "#0e3b24"  # observed onset before the run: darker than the first forecast week
 _ONSET_COLORS = ["#1b5e3b", "#2e7d4f", "#4f9a55", "#7db55a", "#a9c95f", "#d3d96a", "#f1e483"]
 _NO_ONSET_COLOR = "#cfcac0"
 
 
-def onset_legend(init_date: date, day_count: int, week_length: int = 7) -> Legend:
+_OUT_OF_SEASON_COLOR = "#ebe7df"
+# Season tracker codes (see cumulus.subseasonal.season_state): out of season, and onset before the run.
+OUT_OF_SEASON_VALUE = -9999.0
+_STARTED_BEFORE_LOWER = -9000.0
+
+
+def onset_legend(init_date: date, day_count: int, week_length: int = 7, *, tracked: bool = False) -> Legend:
     """Weekly lead-day classes labelled with their calendar dates; depends on the run, so not fixed.
 
-    Values are lead days (1 = the first forecast day); 0 means no onset inside the forecast.
+    Values are lead days (1 = the first forecast day); 0 means no onset (yet). With ``tracked`` (the
+    season tracker) negative values are onsets observed before the run, and OUT_OF_SEASON_VALUE
+    marks places with no season open.
     """
-    bins = [LegendBin(lower=0, upper=1, color=_NO_ONSET_COLOR, label="No onset")]
+    bins = []
+    if tracked:
+        bins += [
+            LegendBin(lower=OUT_OF_SEASON_VALUE - 1, upper=_STARTED_BEFORE_LOWER, color=_OUT_OF_SEASON_COLOR, label="Out of season"),
+            LegendBin(lower=_STARTED_BEFORE_LOWER, upper=0, color=_STARTED_COLOR, label=f"Started before {init_date.day} {init_date:%b}"),
+        ]
+    bins.append(LegendBin(lower=0, upper=1, color=_NO_ONSET_COLOR, label="Not yet" if tracked else "No onset"))
     starts = list(range(1, day_count + 1, week_length))
     last = init_date
     for position, start in enumerate(starts):
@@ -255,12 +270,14 @@ def onset_legend(init_date: date, day_count: int, week_length: int = 7) -> Legen
                 label=f"{first.day} {first:%b}–{last.day} {last:%b}",
             )
         )
-    return Legend(key="onset", unit="date", bins=tuple(bins), note=f"Grey: no onset by {last.day} {last:%b}")
+    note = f"Not yet: no onset by {last.day} {last:%b}" if tracked else f"Grey: no onset by {last.day} {last:%b}"
+    return Legend(key="onset", unit="date", bins=tuple(bins), note=note)
 
 
 # Onset countdown for one day: started, then how many days until it starts; grey if not in the forecast.
 # Values are (onset lead day - selected day): <= 0 started, 1.. days to go, NO_ONSET for none.
 NO_ONSET = 999.0
+OUT_OF_SEASON_COUNTDOWN = 1999.0
 
 ONSET_COUNTDOWN = Legend(
     key="onset_countdown",
@@ -272,7 +289,8 @@ ONSET_COUNTDOWN = Legend(
         LegendBin(lower=8, upper=15, color="#a9c95f", label="8–14 days"),
         LegendBin(lower=15, upper=22, color="#d3d96a", label="15–21 days"),
         LegendBin(lower=22, upper=NO_ONSET, color="#f1e483", label="22+ days"),
-        LegendBin(lower=NO_ONSET, upper=None, color=_NO_ONSET_COLOR, label="Not in forecast"),
+        LegendBin(lower=NO_ONSET, upper=OUT_OF_SEASON_COUNTDOWN, color=_NO_ONSET_COLOR, label="Not in forecast"),
+        LegendBin(lower=OUT_OF_SEASON_COUNTDOWN, upper=None, color=_OUT_OF_SEASON_COLOR, label="Out of season"),
     ),
     note="Days until the rains set in",
 )

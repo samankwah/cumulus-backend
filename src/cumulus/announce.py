@@ -29,7 +29,7 @@ from cumulus.subseasonal.ingest import ACTIVE_FILE_NAME, for_model, source_dir
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_API_URL = "https://cumulus-backend.vercel.app"
+DEFAULT_API_URL = "https://cumulus-backend-jn7m.onrender.com"
 EVENT = "run.published"
 WEBHOOK_ATTEMPTS = 3
 

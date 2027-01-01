@@ -5,7 +5,7 @@ FastAPI service and Python package (`cumulus`) behind the Cumulus forecast map f
 - the seasonal (wass2s) products;
 - the advisory and model endpoints.
 
-**Live API:** https://cumulus-backend.vercel.app (try [`/health`](https://cumulus-backend.vercel.app/health)) · **Frontend:** [`cumulus-frontend`](https://github.com/samankwah/cumulus-frontend)
+**Live API:** https://cumulus-backend-jn7m.onrender.com (try [`/health`](https://cumulus-backend-jn7m.onrender.com/health)) · **Frontend:** [`cumulus-frontend`](https://github.com/samankwah/cumulus-frontend)
 
 The repo is self-contained:
 - runtime config is in `configs/`;
@@ -113,12 +113,12 @@ python -m pytest
 
 ## Deployment
 
-The `main` branch deploys to Vercel. The root `main.py` adds `src/` to the import path and exposes `cumulus.main:app`. The committed `data/` artifacts are served as they are.
+The `main` branch deploys to Render (`pip install .`, then `uvicorn main:app`). The root `main.py` adds `src/` to the import path and exposes `cumulus.main:app`. The committed `data/` artifacts are served as they are.
 
 ## Project structure
 
 ```
-main.py              Vercel entrypoint
+main.py              Server entrypoint
 configs/             base, model, advisory, seasonal_map and locations YAML
 data/                committed artifacts, district GeoJSON, sample forecast, baseline model
 src/cumulus/
